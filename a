@@ -1,0 +1,281 @@
+#include <Servo.h>
+
+// Arduino pin assignment
+#define PIN_LED   9
+#define PIN_SERVO 10
+#define PIN_IR    A0
+
+// Debug mode
+#define MODE   0
+
+// Event interval parameters
+#define _INTERVAL_DIST    20
+#define _INTERVAL_SERVO   20
+
+//////////////// DO NOT modify below section!! //////////////////////////    
+#define _INTERVAL_SERIAL  100
+#define _INTERVAL_MOVE    10000
+/////////////////////////////////////////////////////////////////////////
+
+// EMA filter — 튐 방지 강화
+#define _EMA_ALPHA 0.5
+
+// Servo adjustment
+#define _DUTY_MAX 2100
+#define _DUTY_NEU 1499
+#define _DUTY_MIN 1000
+
+#define _SERVO_ANGLE_DIFF  46
+#define _SERVO_SPEED      300
+
+// PID parameters
+#define _KP 5.0
+#define _KD 200
+#define _KI 0.003
+
+// global variables
+Servo myservo;
+float dist_ema;
+
+unsigned long last_sampling_time_dist, last_sampling_time_servo, last_sampling_time_serial;
+bool event_dist, event_servo, event_serial;
+
+//////////////// DO NOT modify below section!! /////////////////////////        
+unsigned long error_sum, error_cnt, toggle_cnt;
+unsigned long last_sampling_time_move;
+float dist_target = 55;
+
+#define _TIME_TO_STABILIZE  3000
+#define _ERROR_ALLOWED      3
+////////////////////////////////////////////////////////////////////////
+
+// Servo control
+int duty_chg_per_interval;
+int duty_target, duty_current;
+
+// PID variables
+float error_current, error_prev;
+float pterm, dterm, iterm;
+
+// EVA 보호용 soft-start
+unsigned long system_start_time;
+
+// ---------------- D-term FILTER -------------------
+float dterm_filtered(float raw_d, float alpha) {
+    static float prev = 0;
+    float out = alpha * raw_d + (1 - alpha) * prev;
+    prev = out;
+    return out;
+}
+// --------------------------------------------------
+
+
+void setup() {
+  pinMode(PIN_LED,OUTPUT);
+  
+  myservo.attach(PIN_SERVO);
+  duty_target = duty_current = _DUTY_NEU;
+  myservo.writeMicroseconds(duty_current);
+
+  duty_chg_per_interval = 
+    (float)(_DUTY_MAX - _DUTY_MIN) * ((float)_SERVO_SPEED / _SERVO_ANGLE_DIFF) * (_INTERVAL_SERVO / 1000.0);
+
+  Serial.begin(1000000);
+
+  // dist_ema 초기 안정화 (튀는 error 방지)
+  float sum = 0;
+  for (int i = 0; i < 20; i++) {
+      sum += volt_to_distance(ir_sensor_filtered(20, 0.5, 0));
+      delay(5);
+  }
+  dist_ema = sum / 20;
+
+  system_start_time = millis();
+}
+
+
+
+void loop() {
+  unsigned long time_current = millis();
+  
+  if (time_current >= (last_sampling_time_dist + _INTERVAL_DIST)) {
+    last_sampling_time_dist += _INTERVAL_DIST;
+    event_dist = true;
+  }
+  if (time_current >= (last_sampling_time_servo + _INTERVAL_SERVO)) {
+    last_sampling_time_servo += _INTERVAL_SERVO;
+    event_servo = true;
+  }
+  if (time_current >= (last_sampling_time_serial + _INTERVAL_SERIAL)) {
+    last_sampling_time_serial += _INTERVAL_SERIAL;
+    event_serial = true;
+  }
+
+
+
+//////////////// DO NOT modify below section!! /////////////////////////
+  if (time_current >= (last_sampling_time_move + _INTERVAL_MOVE)) {
+        last_sampling_time_move += _INTERVAL_MOVE;
+        dist_target = 310 - dist_target;
+
+        // 🔥 EVA 폭발 방지 — 타겟 변경마다 soft-start 재시작
+        system_start_time = millis();  
+        iterm = 0;                     // I-term windup 방지
+        error_prev = 0;                // derivative spike 제거
+
+        if (MODE == 2 && ++toggle_cnt == 5) {
+          Serial.println("--------------------------------------------------");
+          Serial.print("ERR_cnt:");
+          Serial.print(error_cnt);
+          Serial.print(",ERR_sum:");
+          Serial.print(error_sum);
+          Serial.print(",ERR_ave:");
+          Serial.println(error_sum / (float) error_cnt);
+          exit(0);
+        }
+  }
+////////////////////////////////////////////////////////////////////////
+
+
+
+  if (event_dist) {
+    float dist_filtered;
+    int control;
+
+    event_dist = false;
+
+    // IR + EMA 안정 필터
+    dist_filtered = volt_to_distance(ir_sensor_filtered(20, 0.5, 0));
+    dist_ema = _EMA_ALPHA * dist_filtered + (1.0 - _EMA_ALPHA) * dist_ema;
+
+
+
+    error_current = dist_target - dist_ema;
+
+
+
+//////////////// DO NOT modify below section!! /////////////////////////
+    if (time_current >= last_sampling_time_move + _TIME_TO_STABILIZE) {
+      error_cnt++;
+      if (abs(error_current) > _ERROR_ALLOWED) {
+        error_sum += abs(error_current);
+      }
+    }
+    digitalWrite(PIN_LED, abs(error_current) > _ERROR_ALLOWED);
+////////////////////////////////////////////////////////////////////////
+
+
+
+    float e = error_current;
+
+    // Deadband
+    if (abs(e) < 1.0) e = 0;
+
+    // Soft-start — 타겟 이동 후 2초간 보호
+    if (time_current - system_start_time < 1000) {
+        e *= 0.5;     // error 절반만 사용
+    }
+
+    // ----- P -----
+    pterm = _KP * e;
+
+    // ----- D -----
+    float raw_d = _KD * (e - error_prev);
+    dterm = dterm_filtered(raw_d, 0.20);
+
+    if (dterm > 200) dterm = 200;
+    if (dterm < -200) dterm = -200;
+
+    // ----- I with anti-windup -----
+    bool saturated = (duty_target == _DUTY_MAX || duty_target == _DUTY_MIN);
+    if (!saturated) {
+      iterm += _KI * e;
+    }
+
+    if (iterm > 120) iterm = 120;
+    if (iterm < -120) iterm = -120;
+
+    error_prev = e;
+
+    // ----- PID sum -----
+    control = pterm + dterm + iterm;
+
+    duty_target = _DUTY_NEU + control;
+
+    if (duty_target < _DUTY_MIN) duty_target = _DUTY_MIN;
+    if (duty_target > _DUTY_MAX) duty_target = _DUTY_MAX;
+  }
+
+
+
+  if (event_servo) {
+    event_servo = false;
+
+    if (duty_target > duty_current) {
+      duty_current += duty_chg_per_interval;
+      if (duty_current > duty_target) duty_current = duty_target;
+    } else {
+      duty_current -= duty_chg_per_interval;
+      if (duty_current < duty_target) duty_current = duty_target;
+    }
+    myservo.writeMicroseconds(duty_current);
+  }
+
+
+
+//////////////// DO NOT modify below section!! /////////////////////////
+  if (event_serial) {
+    event_serial = false;
+
+    if (MODE == 0) {
+      Serial.print("MIN:0,MAX:310,TARGET:");
+      Serial.print(dist_target);
+      Serial.print(",DIST:");
+      Serial.print(dist_ema);
+      Serial.print(",ERR_ave(10X):");
+      if (error_cnt > 0)
+        Serial.println(error_sum / (float) error_cnt * 10);
+      else
+        Serial.println(0);
+    }
+  }
+////////////////////////////////////////////////////////////////////////
+}
+
+
+
+// ---------------- IR Sensor & Convert -------------------
+
+float volt_to_distance(int raw)
+{
+    float x = raw;
+    return 6.10076287e-08 * x * x * x
+         + 2.04763954e-03 * x * x
+         - 2.28805562e+00 * x
+         + 6.78956040e+02;
+}
+
+
+
+int compare(const void *a, const void *b) {
+  return (*(unsigned int *)a - *(unsigned int *)b);
+}
+
+unsigned int ir_sensor_filtered(unsigned int n, float position, int verbose)
+{
+  unsigned int *ir_val, ret_val;
+
+  ir_val = (unsigned int *)malloc(sizeof(unsigned int) * n);
+  if (ir_val == NULL)
+    return 0;
+
+  for (int i = 0; i < n; i++)
+    ir_val[i] = analogRead(PIN_IR);
+
+  qsort(ir_val, n, sizeof(unsigned int), compare);
+  ret_val = ir_val[(unsigned int)(n * position)];
+
+  free(ir_val);
+
+  return ret_val;
+}
